@@ -1,0 +1,19 @@
+[package]
+name = "droidgipbridge-bridge"
+description = "Native library of the droidgipbridge app: drives the GIP pad over USB and feeds the helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "droidgipbridge"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+droidgipbridge-protocol = { path = "../protocol" }
+jni = "0.22"
+libc = "0.2"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"

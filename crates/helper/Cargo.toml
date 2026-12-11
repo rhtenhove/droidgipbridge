@@ -1,0 +1,10 @@
+[package]
+name = "droidgipbridge-helper"
+description = "Runs as the shell user (started via adb) and owns the virtual gamepad on /dev/uhid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+droidgipbridge-protocol = { path = "../protocol" }
+libc = "0.2"

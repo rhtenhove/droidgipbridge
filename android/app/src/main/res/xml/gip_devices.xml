@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Any GIP (Xbox One / Series protocol) device, whatever its vendor:
+     vendor-specific class 255, subclass 71, protocol 208. -->
+<resources>
+    <usb-device class="255" subclass="71" protocol="208" />
+    <!-- 8BitDo receivers start in Xbox 360 mode; the app greets them so they
+         switch to GIP (see BridgeService.greetXbox360). -->
+    <usb-device vendor-id="11720" class="255" subclass="93" protocol="1" />
+</resources>

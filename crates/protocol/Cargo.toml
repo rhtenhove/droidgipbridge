@@ -1,0 +1,8 @@
+[package]
+name = "droidgipbridge-protocol"
+description = "GIP (Xbox One protocol) framing, the virtual pad's HID reports, and the app/helper link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

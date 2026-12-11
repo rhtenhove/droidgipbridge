@@ -1,0 +1,24 @@
+#!/bin/sh
+# Build the helper and the app for 64-bit ARM Android (API 30+).
+#
+# Needs: rustup target aarch64-linux-android, cargo-ndk, an Android SDK with
+# the NDK (ANDROID_HOME, or ~/Android/Sdk), and a JDK for Gradle.
+#
+# Outputs:
+#   target/aarch64-linux-android/release/droidgipbridge-helper
+#   android/app/build/outputs/apk/debug/app-debug.apk
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+
+cargo ndk -t arm64-v8a -P 30 -o android/app/src/main/jniLibs \
+    build --release -p droidgipbridge-bridge
+cargo ndk -t arm64-v8a -P 30 build --release -p droidgipbridge-helper
+
+cd android
+./gradlew --quiet assembleDebug
+
+echo "helper: $root/target/aarch64-linux-android/release/droidgipbridge-helper"
+echo "app:    $root/android/app/build/outputs/apk/debug/app-debug.apk"

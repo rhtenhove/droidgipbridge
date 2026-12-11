@@ -1,0 +1,33 @@
+#!/bin/sh
+# Install or update droidgipbridge on an Android device over adb, then
+# (re)start the helper. After a reboot of the device, the helper only needs
+# starting again:
+#   adb -s <serial> shell sh /data/local/tmp/droidgipbridge/droidgipbridge.sh ensure
+#
+# Usage: scripts/deploy <adb serial>     e.g. scripts/deploy 192.0.2.10:5555
+set -eu
+
+serial=${1:?usage: scripts/deploy <adb serial>}
+root=$(cd "$(dirname "$0")/.." && pwd)
+helper="$root/target/aarch64-linux-android/release/droidgipbridge-helper"
+apk="$root/android/app/build/outputs/apk/debug/app-debug.apk"
+dir=/data/local/tmp/droidgipbridge
+
+die() { echo "deploy: $*" >&2; exit 1; }
+dev() { adb -s "$serial" "$@"; }
+
+[ -x "$helper" ] && [ -f "$apk" ] || die "build first: scripts/build"
+dev get-state > /dev/null 2>&1 || die "no adb device $serial (adb connect $serial ?)"
+
+dev install -r "$apk" > /dev/null
+dev shell "mkdir -p $dir && chmod 711 $dir"
+# Stop the running helper before replacing its binary.
+if dev shell "[ -f $dir/droidgipbridge.sh ]"; then
+    dev shell "sh $dir/droidgipbridge.sh stop" > /dev/null
+fi
+dev push "$helper" "$dir/droidgipbridge-helper" > /dev/null
+dev push "$root/scripts/device/droidgipbridge.sh" "$dir/droidgipbridge.sh" > /dev/null
+dev shell "chmod 755 $dir/droidgipbridge-helper $dir/droidgipbridge.sh"
+dev shell "sh $dir/droidgipbridge.sh restart"
+echo "helper log: adb -s $serial shell cat $dir/helper.log"
+echo "app log:    adb -s $serial logcat -s droidgipbridge"
