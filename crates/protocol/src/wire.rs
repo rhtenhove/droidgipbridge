@@ -2,8 +2,12 @@
 //! may write `/dev/uhid`), over TCP on 127.0.0.1.
 //!
 //! Any app on the device can connect to a localhost port, so the first frame
-//! must carry the token the helper was started with; the start script hands the
-//! same token to the app. Frames: `type: u8, length: u16 LE, payload`.
+//! must carry the token the helper was started with; the device script hands
+//! the same token to the app. Frames: `type: u8, length: u16 LE, payload`.
+//!
+//! The app sends HELLO, the PAD_* frames and AUDIO_START / AUDIO_STOP; the
+//! helper sends AUDIO_PCM (the device's sound, 48 kHz S16LE stereo) while a
+//! capture runs.
 
 use std::io::{self, Read, Write};
 
@@ -15,6 +19,12 @@ pub const HELLO: u8 = 1;
 pub const PAD_CREATE: u8 = 2;
 pub const PAD_REPORT: u8 = 3;
 pub const PAD_DESTROY: u8 = 4;
+/// Start capturing the device's audio output (which silences its speakers).
+pub const AUDIO_START: u8 = 5;
+/// Stop capturing; the device's own output plays again.
+pub const AUDIO_STOP: u8 = 6;
+/// Captured PCM, helper to app.
+pub const AUDIO_PCM: u8 = 7;
 
 pub fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_PAYLOAD {

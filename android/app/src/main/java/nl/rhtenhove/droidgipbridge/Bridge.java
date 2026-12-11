@@ -17,4 +17,7 @@ final class Bridge {
 
     /** Stop the session and wait for its thread. */
     static native void nativeStop(long handle);
+
+    /** Play a sine tone into the controller's headset jack. */
+    static native boolean nativeTone(long handle, int freq, int ms);
 }

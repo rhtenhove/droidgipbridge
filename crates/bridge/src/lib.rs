@@ -2,24 +2,28 @@
 //!
 //! Java calls `Bridge.nativeStart(fd, epIn, epOut, port, token)` once it has
 //! opened the controller and claimed its GIP interface, and `nativeStop(handle)`
-//! when the controller goes away. The methods are bound in `JNI_OnLoad`, so the
+//! when the controller goes away. `nativeTone(handle, freq, ms)` plays a test
+//! tone into the headset jack. The methods are bound in `JNI_OnLoad`, so the
 //! Java class name appears only there.
 
+pub mod audio;
 pub mod session;
 pub mod usb;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JClass, JString};
-use jni::sys::{jint, jlong, JNI_ERR, JNI_VERSION_1_6};
+use jni::sys::{jboolean, jint, jlong, JNI_ERR, JNI_VERSION_1_6};
 use jni::{jni_str, EnvUnowned, JavaVM, NativeMethod};
 
 struct Running {
     stop: Arc<AtomicBool>,
+    commands: Sender<session::Command>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -46,14 +50,19 @@ extern "system" fn native_start<'local>(
             };
             let stop = Arc::new(AtomicBool::new(false));
             let stop2 = stop.clone();
+            let (commands, rx) = mpsc::channel();
             let thread = std::thread::Builder::new()
                 .name("droidgipbridge".into())
-                .spawn(move || session::run(usb, cfg, stop2))
+                .spawn(move || session::run(usb, cfg, stop2, rx))
                 .ok();
             if thread.is_none() {
                 return Ok(0);
             }
-            Ok(Box::into_raw(Box::new(Running { stop, thread })) as jlong)
+            Ok(Box::into_raw(Box::new(Running {
+                stop,
+                commands,
+                thread,
+            })) as jlong)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -73,6 +82,28 @@ extern "system" fn native_stop<'local>(
     if let Some(t) = running.thread.take() {
         let _ = t.join();
     }
+}
+
+extern "system" fn native_tone<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    freq: jint,
+    ms: jint,
+) -> jboolean {
+    if handle == 0 || freq <= 0 || ms <= 0 {
+        return false;
+    }
+    // SAFETY: handle came from native_start and stays valid until
+    // native_stop, which Java never calls concurrently with this.
+    let running = unsafe { &*(handle as *const Running) };
+    running
+        .commands
+        .send(session::Command::Tone {
+            freq: freq as f32,
+            ms: ms as u32,
+        })
+        .is_ok()
 }
 
 /// Binds Bridge's native methods. Runs on the thread that called
@@ -107,6 +138,11 @@ pub unsafe extern "system" fn JNI_OnLoad(
                 jni_str!("nativeStop"),
                 jni_str!("(J)V"),
                 native_stop as *mut c_void,
+            ),
+            NativeMethod::from_raw_parts(
+                jni_str!("nativeTone"),
+                jni_str!("(JII)Z"),
+                native_tone as *mut c_void,
             ),
         ]
     };

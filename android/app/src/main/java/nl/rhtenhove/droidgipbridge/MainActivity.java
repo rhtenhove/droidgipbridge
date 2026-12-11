@@ -16,7 +16,7 @@ public class MainActivity extends Activity {
     private final Runnable refresh = new Runnable() {
         @Override
         public void run() {
-            text.setText("droidgipbridge\n\n" + BridgeService.status);
+            text.setText(getString(R.string.status, BridgeService.status));
             handler.postDelayed(this, 1000);
         }
     };

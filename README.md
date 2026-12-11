@@ -8,9 +8,9 @@ Written for an NVIDIA Shield TV (Android 11) with an 8BitDo Ultimate 3-mode
 for Xbox on its 2.4 GHz dongle, playing Amazon Luna. Any device that speaks
 GIP over USB (USB interface class 255, subclass 71, protocol 208) should work.
 
-**Status:** controller input works: tested on a Shield TV (Android 11) with
-the 8BitDo receiver, in Amazon Luna. Headphone-jack audio is planned (see
-[Roadmap](#roadmap)).
+**Status:** works on a Shield TV (Android 11) with the 8BitDo receiver, in
+Amazon Luna: controller input, and the device's sound in headphones plugged
+into the controller's 3.5 mm jack.
 
 ## Why
 
@@ -52,6 +52,31 @@ Android kernels never send it, so the controller blinks and switches off. The
 app sends that greeting to 8BitDo devices in Xbox 360 mode and then bridges
 the GIP device that replaces it. Android asks for USB permission for each of
 the two identities once.
+
+### Headphones on the controller
+
+Plug headphones into the controller's jack and the device's sound moves there;
+unplug them and it plays on the device again, as on an Xbox. The pad reports
+the plug in its headset volume report (GIP `AUDIO_CONTROL` `03 84 ..` in,
+`03 80 ..` out, then the output, chat and microphone levels). The 8BitDo
+starts its jack at 70 % and has no volume buttons, so on plug-in the app sets
+the output to 100 % (as Linux's xone driver does); the device's own volume
+control applies on top. While
+headphones are in, the helper records the device's output with
+`REMOTE_SUBMIX`, which needs `CAPTURE_AUDIO_OUTPUT`: the shell user holds it,
+apps cannot get it. The recorder is a small Java class in the APK
+(`Capture.java`) that the helper runs as the shell user with `app_process`, as
+scrcpy does; recording this source also silences the device's own speakers.
+The app buffers the PCM briefly (about 30 ms, steering out the drift between
+the two clocks a sample at a time) and streams it to the jack as isochronous
+`AUDIO_SAMPLES` packets, one per millisecond, through usbfs ioctls (Android's
+Java USB API has no isochronous transfers).
+
+On Android 11 recording may only start while the recording uid has an
+activity on screen, so the capture briefly opens the Shell app's heap-dump
+activity and closes it again once recording runs: a dialog flashes for about
+a quarter of a second when you plug the headphones in. Android 12 and later
+don't need this.
 
 `crates/protocol` holds the platform-independent parts (GIP framing, the HID
 report, the app/helper link) and is unit-tested on any host.
@@ -104,19 +129,25 @@ Debug Bridge integration (`androidtv.adb_command`), and to track the state.
 
 ## Roadmap
 
-1. Controller input over USB (this release).
-2. Audio to the controller's 3.5 mm jack: GIP audio bring-up and isochronous
-   streaming. The sequence is proven on Linux with libusb (48 kHz stereo,
-   `AUDIO_CONTROL` format then `POWER ON`, one framed packet per millisecond).
-3. The device's audio output captured by the helper (as scrcpy does) and sent
-   to the jack.
-4. Rumble (uhid OUTPUT events to GIP command 0x09) and the extra buttons.
+Done: controller input; the device's sound in the controller's headphone jack
+(a test tone too:
+`adb shell am start-foreground-service -n nl.rhtenhove.droidgipbridge/.BridgeService --ei tone 3000 [--ei freq 440]`).
+
+Next:
+
+- Rumble (uhid OUTPUT events to GIP command 0x09) and the extra buttons.
+- The headset microphone (the pad's isochronous IN endpoint already delivers
+  data).
+- The headphone state is only known once the pad reports it: when it powers
+  its audio path (on connect) or the plug changes. After an app restart with
+  the controller still on, re-plug once.
 
 ## Credits
 
 - [scrcpy](https://github.com/Genymobile/scrcpy): the HID gamepad descriptor
-  and report layout (Apache-2.0, see [NOTICE](NOTICE)), and the shell-user
-  helper approach.
+  and report layout, and the runtime set-up and Android 11 workaround for
+  recording as the shell user (Apache-2.0, see [NOTICE](NOTICE)); also the
+  shell-user helper approach.
 - The Linux `xpad` and [xone](https://github.com/medusalix/xone) drivers, and
   Microsoft's MS-GIPUSB specification: GIP protocol details.
 - [wolverine-linux](https://github.com/salaroli/wolverine-linux): notes on the

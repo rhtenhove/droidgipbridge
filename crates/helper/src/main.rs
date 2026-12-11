@@ -9,12 +9,19 @@
 //! must be HELLO with the token from `--token-file`; any app could otherwise
 //! connect to the port and type on the pad.
 //!
+//! On request it also captures the device's audio output for the controller's
+//! headset jack: recording that needs CAPTURE_AUDIO_OUTPUT, which the shell
+//! user holds and apps cannot get. The recorder is Java (`Capture` in the
+//! app's APK, run with `app_process`); this process forwards its PCM.
+//!
 //! Usage: droidgipbridge-helper --token-file <path> [--port N]
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use droidgipbridge_protocol::{vpad, wire};
@@ -101,6 +108,87 @@ impl Drop for Pad {
     }
 }
 
+const APP_PACKAGE: &str = "nl.rhtenhove.droidgipbridge";
+const CAPTURE_CLASS: &str = "nl.rhtenhove.droidgipbridge.Capture";
+/// PCM per AUDIO_PCM frame: 10 ms of 48 kHz S16LE stereo.
+const PCM_CHUNK: usize = 1920;
+
+/// The app's APK, which carries the capture class.
+fn apk_path() -> io::Result<String> {
+    let out = Command::new("pm")
+        .args(["path", APP_PACKAGE])
+        .stderr(Stdio::null())
+        .output()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("package:"))
+        .map(|p| p.trim().to_string())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{APP_PACKAGE} not installed"),
+            )
+        })
+}
+
+/// A running audio capture whose PCM goes to the client. Stopped on drop,
+/// after which the device plays its own sound again.
+struct Capture {
+    child: Child,
+    forward: Option<JoinHandle<()>>,
+}
+
+impl Capture {
+    fn start(mut client: TcpStream) -> io::Result<Capture> {
+        let apk = apk_path()?;
+        let mut child = Command::new("app_process")
+            .env("CLASSPATH", apk)
+            .args(["/", CAPTURE_CLASS, "--foreground"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit()) // into the helper's log
+            .spawn()?;
+        let mut pcm = child.stdout.take().expect("stdout is piped");
+        let forward = std::thread::spawn(move || {
+            let mut buf = [0u8; PCM_CHUNK];
+            loop {
+                if let Err(e) = pcm.read_exact(&mut buf) {
+                    if e.kind() != io::ErrorKind::UnexpectedEof {
+                        log(format!("capture: {e}"));
+                    }
+                    break;
+                }
+                if wire::write_frame(&mut client, wire::AUDIO_PCM, &buf).is_err() {
+                    break; // client gone; the capture is stopped on drop
+                }
+            }
+        });
+        log("audio capture started");
+        Ok(Capture {
+            child,
+            forward: Some(forward),
+        })
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(t) = self.forward.take() {
+            let _ = t.join();
+        }
+        // On Android 11 the capture briefly opens a shell activity while it
+        // starts; if it was killed in that moment, close the activity too.
+        let _ = Command::new("am")
+            .args(["force-stop", "com.android.shell"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        log("audio capture stopped");
+    }
+}
+
 fn serve(mut stream: TcpStream, token: &[u8]) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -112,6 +200,7 @@ fn serve(mut stream: TcpStream, token: &[u8]) -> io::Result<()> {
     log("client authenticated");
 
     let mut pad: Option<Pad> = None;
+    let mut capture: Option<Capture> = None;
     loop {
         let (kind, payload) = match wire::read_frame(&mut stream) {
             Ok(f) => f,
@@ -134,9 +223,19 @@ fn serve(mut stream: TcpStream, token: &[u8]) -> io::Result<()> {
                     log("virtual pad destroyed");
                 }
             }
+            wire::AUDIO_START => {
+                if capture.is_none() {
+                    match Capture::start(stream.try_clone()?) {
+                        Ok(c) => capture = Some(c),
+                        Err(e) => log(format!("audio capture failed to start: {e}")),
+                    }
+                }
+            }
+            wire::AUDIO_STOP => drop(capture.take()),
             other => log(format!("ignoring frame type {other}")),
         }
     }
+    drop(capture);
     if pad.is_some() {
         log("client gone, virtual pad destroyed");
     }

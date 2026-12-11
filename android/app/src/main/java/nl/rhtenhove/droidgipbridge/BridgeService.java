@@ -1,5 +1,6 @@
 package nl.rhtenhove.droidgipbridge;
 
+import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -28,7 +29,8 @@ import android.util.Log;
  *
  * Started by the app itself, and by the start script through
  * {@code am start-foreground-service ... --es token <t> [--ei port <n>]},
- * which is how the helper's token reaches the app.
+ * which is how the helper's token reaches the app. {@code --ei tone <ms>
+ * [--ei freq <Hz>]} plays a test tone into the controller's headset jack.
  */
 public class BridgeService extends Service {
     private static final String TAG = "droidgipbridge";
@@ -68,6 +70,13 @@ public class BridgeService extends Service {
         }
     };
 
+    // Before Android 13 there is no export flag. A spoofed USB_PERMISSION
+    // broadcast would only make the service re-check the real permission.
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private void registerLegacy(IntentFilter filter) {
+        registerReceiver(receiver, filter);
+    }
+
     @SuppressWarnings("deprecation")
     private static UsbDevice legacyDevice(Intent intent) {
         return intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
@@ -87,7 +96,7 @@ public class BridgeService extends Service {
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(receiver, filter);
+            registerLegacy(filter);
         }
     }
 
@@ -103,6 +112,15 @@ public class BridgeService extends Service {
         }
         goForeground();
         startSession();
+        if (intent != null && intent.hasExtra("tone")) {
+            int ms = intent.getIntExtra("tone", 2000);
+            int freq = intent.getIntExtra("freq", 440);
+            if (session == 0) {
+                Log.w(TAG, "tone requested, but no controller is bridged");
+            } else if (!Bridge.nativeTone(session, freq, ms)) {
+                Log.w(TAG, "tone request rejected");
+            }
+        }
         return START_STICKY;
     }
 
@@ -117,11 +135,7 @@ public class BridgeService extends Service {
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setOngoing(true)
                 .build();
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-        } else {
-            startForeground(NOTIFICATION_ID, n);
-        }
+        startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
     }
 
     private void setStatus(String s) {

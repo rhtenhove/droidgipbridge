@@ -27,6 +27,19 @@ pub const OPT_CHUNK: u8 = 0x80;
 
 pub const POWER_ON: u8 = 0x00;
 
+/// AUDIO_CONTROL sub-command that sets the sample format of both directions.
+pub const AUDIO_CONTROL_FORMAT: u8 = 0x02;
+/// Format code for 48 kHz, 16-bit, stereo.
+pub const AUDIO_FORMAT_48K_STEREO: u8 = 0x10;
+/// AUDIO_CONTROL sub-command for the headset volume: reported by the pad (on
+/// a plug change and when its audio path powers on) and set by the host.
+pub const AUDIO_CONTROL_VOLUME: u8 = 0x03;
+/// Volume "mute" byte: the jack is live (unmuted). The pad reports it only
+/// while headphones are plugged in.
+pub const AUDIO_UNMUTED: u8 = 0x04;
+/// One AUDIO_SAMPLES frame carries 1 ms: 48 frames x 2 channels x 2 bytes.
+pub const AUDIO_FRAME_BYTES: usize = 192;
+
 /// A parsed GIP message. `payload` borrows from the received buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Message<'a> {
@@ -128,6 +141,80 @@ pub fn power_on(client: u8, seq: u8) -> Vec<u8> {
     encode(CMD_POWER, client | OPT_INTERNAL, seq, &[POWER_ON])
 }
 
+/// `08 20 <seq> 03 02 10 10`: headset audio as 48 kHz stereo in both
+/// directions. Sent before [`power_on`], which then wakes the audio path.
+pub fn audio_format(client: u8, seq: u8) -> Vec<u8> {
+    encode(
+        CMD_AUDIO_CONTROL,
+        client | OPT_INTERNAL,
+        seq,
+        &[
+            AUDIO_CONTROL_FORMAT,
+            AUDIO_FORMAT_48K_STEREO,
+            AUDIO_FORMAT_48K_STEREO,
+        ],
+    )
+}
+
+/// Header of one isochronous AUDIO_SAMPLES packet (`60 20 <seq> c0 81 00`),
+/// followed on the wire by [`AUDIO_FRAME_BYTES`] of S16LE PCM. The audio
+/// stream counts its own sequence numbers.
+pub fn audio_samples_header(client: u8, seq: u8) -> Vec<u8> {
+    header(
+        CMD_AUDIO_SAMPLES,
+        client | OPT_INTERNAL,
+        seq,
+        AUDIO_FRAME_BYTES,
+    )
+}
+
+/// A headset volume report: `03 <mute> <out> <chat> <in> ..`, levels 0-100
+/// (the pad sets bit 7 on each byte it reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadsetVolume {
+    /// Headphones are plugged in (the jack is unmuted).
+    pub plugged: bool,
+    pub out: u8,
+    pub chat: u8,
+    pub input: u8,
+}
+
+/// The headset volume report in an AUDIO_CONTROL payload, if it is one.
+/// 8BitDo Ultimate 3: `03 84 c6 b2 e4 80 00 00` is plugged in, output 70,
+/// chat 50, microphone 100; `03 80 ..` is unplugged.
+pub fn parse_headset(payload: &[u8]) -> Option<HeadsetVolume> {
+    match payload {
+        [AUDIO_CONTROL_VOLUME, mute, out, chat, input, ..] => Some(HeadsetVolume {
+            plugged: mute & AUDIO_UNMUTED != 0,
+            out: out & 0x7f,
+            chat: chat & 0x7f,
+            input: input & 0x7f,
+        }),
+        _ => None,
+    }
+}
+
+/// `08 2<c> <seq> 08 03 04 <out> <chat> <in> 00 00 00`: set the headset
+/// levels (0-100), jack unmuted. Addressed to the headset's client, which is
+/// not the pad's own (the 8BitDo's headset is client 1).
+pub fn audio_volume(client: u8, seq: u8, out: u8, chat: u8, input: u8) -> Vec<u8> {
+    encode(
+        CMD_AUDIO_CONTROL,
+        client | OPT_INTERNAL,
+        seq,
+        &[
+            AUDIO_CONTROL_VOLUME,
+            AUDIO_UNMUTED,
+            out,
+            chat,
+            input,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+
 /// Decoded state of a standard GIP input report (command 0x20).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Input {
@@ -206,13 +293,28 @@ mod tests {
         // 8BitDo Ultimate 3 on Windows (capture app-test-mode.pcap) and the
         // audio bring-up proven with gip-tone.
         assert_eq!(power_on(0, 5)[..4], hex("05 20 05 01")[..]);
-        assert_eq!(
-            encode(CMD_AUDIO_CONTROL, 0x20, 1, &[2, 0x10, 0x10]),
-            hex("08 20 01 03 02 10 10")
+        assert_eq!(audio_format(0, 1), hex("08 20 01 03 02 10 10"));
+        assert_eq!(audio_samples_header(0, 7), hex("60 20 07 c0 81 00"));
+    }
+
+    #[test]
+    fn headset_volume_from_capture() {
+        let v = parse_headset(&hex("03 84 c6 b2 e4 80 00 00")).unwrap();
+        assert_eq!((v.plugged, v.out, v.chat, v.input), (true, 70, 50, 100));
+        assert!(
+            !parse_headset(&hex("03 80 c6 b2 e4 80 00 00"))
+                .unwrap()
+                .plugged
         );
+        // The echo of our FORMAT request is not a volume report.
+        assert_eq!(parse_headset(&hex("02 10 10")), None);
+    }
+
+    #[test]
+    fn volume_command_bytes() {
         assert_eq!(
-            header(CMD_AUDIO_SAMPLES, 0x20, 7, 192),
-            hex("60 20 07 c0 81 00")
+            audio_volume(1, 5, 100, 50, 100),
+            hex("08 21 05 08 03 04 64 32 64 00 00 00")
         );
     }
 
