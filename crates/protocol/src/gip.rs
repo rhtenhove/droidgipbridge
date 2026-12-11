@@ -9,6 +9,8 @@
 //! References: the Linux `xpad` driver, the xone driver, Microsoft's
 //! MS-GIPUSB specification, and captures of the 8BitDo Ultimate 3 for Xbox.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 pub const CMD_ACKNOWLEDGE: u8 = 0x01;
 pub const CMD_ANNOUNCE: u8 = 0x02;
 pub const CMD_STATUS: u8 = 0x03;
@@ -116,15 +118,42 @@ pub fn parse(buf: &[u8]) -> Option<Message<'_>> {
     })
 }
 
-/// Sequence counter for messages we send: 1..=255, never 0.
+/// Sequence counter for messages we send: 1..=255, never 0. Shared by the
+/// threads that send to the pad.
 #[derive(Debug, Default)]
-pub struct Sequence(u8);
+pub struct Sequence(AtomicU8);
 
 impl Sequence {
-    pub fn advance(&mut self) -> u8 {
-        self.0 = if self.0 == 255 { 1 } else { self.0 + 1 };
-        self.0
+    pub fn advance(&self) -> u8 {
+        let next = |s: u8| if s == 255 { 1 } else { s + 1 };
+        let prev = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some(next(s)))
+            .expect("the update always succeeds");
+        next(prev)
     }
+}
+
+/// `09 00 seq 09 00 0f 00 00 <strong> <weak> ff 00 ff`: run the two main
+/// motors (0-127 each; both 0 stops them) until told otherwise, as xpad does.
+/// The trigger motors stay off.
+pub fn rumble(client: u8, seq: u8, strong: u8, weak: u8) -> Vec<u8> {
+    encode(
+        CMD_RUMBLE,
+        client,
+        seq,
+        &[0x00, 0x0f, 0x00, 0x00, strong, weak, 0xff, 0x00, 0xff],
+    )
+}
+
+/// GIP power modes (as named in xone).
+pub const POWER_SLEEP: u8 = 0x01;
+pub const POWER_OFF: u8 = 0x04;
+pub const POWER_RESET: u8 = 0x07;
+
+/// `05 20 seq 01 <mode>`: set the pad's power mode.
+pub fn power(client: u8, seq: u8, mode: u8) -> Vec<u8> {
+    encode(CMD_POWER, client | OPT_INTERNAL, seq, &[mode])
 }
 
 /// The host's acknowledgement of `msg` (which had [`OPT_ACK`] set).
@@ -311,6 +340,15 @@ mod tests {
     }
 
     #[test]
+    fn rumble_and_power_off_bytes() {
+        assert_eq!(
+            rumble(0, 7, 96, 32),
+            hex("09 00 07 09 00 0f 00 00 60 20 ff 00 ff")
+        );
+        assert_eq!(power(0, 8, POWER_OFF), hex("05 20 08 01 04"));
+    }
+
+    #[test]
     fn volume_command_bytes() {
         assert_eq!(
             audio_volume(1, 5, 100, 50, 100),
@@ -366,7 +404,7 @@ mod tests {
 
     #[test]
     fn sequence_skips_zero() {
-        let mut s = Sequence(254);
+        let s = Sequence(AtomicU8::new(254));
         assert_eq!([s.advance(), s.advance(), s.advance()], [255, 1, 2]);
     }
 }

@@ -1,140 +1,184 @@
-//! The virtual gamepad the helper creates through `/dev/uhid`.
+//! The virtual gamepad the helper creates through `/dev/uinput`.
 //!
-//! Identity: Microsoft Xbox 360 pad (`045e:028e`) on the USB bus. Android then
-//! applies its stock `Vendor_045e_Product_028e.kl` layout and marks the device
-//! external, which is what Amazon Luna requires before it accepts a pad.
+//! Identity: Microsoft Xbox 360 pad (`045e:028e`) on the USB bus, with the
+//! event codes and ranges of Linux's xpad driver. Android then applies its
+//! stock `Vendor_045e_Product_028e.kl` layout (written for xpad) and marks the
+//! device external, which is what Amazon Luna requires before it accepts a
+//! pad. A uinput device (unlike a uhid one under hid-generic) can also offer
+//! `FF_RUMBLE`, which is how Android vibrates a gamepad.
 //!
-//! The report descriptor and the 15-byte report layout are ported from scrcpy
-//! (app/src/hid/hid_gamepad.c, Apache-2.0; see NOTICE). Keeping them identical
-//! keeps the button mapping that is known to work on Android.
+//! The app sends the pad state as a [`REPORT_SIZE`]-byte report (see
+//! [`report`]); the helper decodes it and writes the evdev events.
 
 use crate::gip;
 
-pub const VENDOR: u32 = 0x045E;
-pub const PRODUCT: u32 = 0x028E;
+pub const VENDOR: u16 = 0x045E;
+pub const PRODUCT: u16 = 0x028E;
 pub const NAME: &str = "Microsoft X-Box 360 Pad";
 /// `BUS_USB` from linux/input.h.
 pub const BUS: u16 = 0x03;
+/// Shown by Android as the device's location; the device script looks for it.
+pub const PHYS: &str = "droidgipbridge";
 
-pub const REPORT_SIZE: usize = 15;
+/// linux/input-event-codes.h
+pub const EV_SYN: u16 = 0x00;
+pub const EV_KEY: u16 = 0x01;
+pub const EV_ABS: u16 = 0x03;
+pub const EV_FF: u16 = 0x15;
+pub const SYN_REPORT: u16 = 0;
+pub const FF_RUMBLE: u16 = 0x50;
 
-#[rustfmt::skip]
-pub const REPORT_DESCRIPTOR: &[u8] = &[
-    0x05, 0x01,                   // Usage Page (Generic Desktop)
-    0x09, 0x05,                   // Usage (Gamepad)
-    0xA1, 0x01,                   // Collection (Application)
-    0xA1, 0x00,                   //   Collection (Physical)
-    0x05, 0x01,                   //     Usage Page (Generic Desktop)
-    0x09, 0x30,                   //     Usage (X)   left stick x
-    0x09, 0x31,                   //     Usage (Y)   left stick y
-    0x09, 0x33,                   //     Usage (Rx)  right stick x
-    0x09, 0x34,                   //     Usage (Ry)  right stick y
-    0x15, 0x00,                   //     Logical Minimum (0)
-    0x27, 0xFF, 0xFF, 0x00, 0x00, //     Logical Maximum (65535)
-    0x75, 0x10,                   //     Report Size (16)
-    0x95, 0x04,                   //     Report Count (4)
-    0x81, 0x02,                   //     Input (Data, Variable, Absolute)
-    0x05, 0x01,                   //     Usage Page (Generic Desktop)
-    0x09, 0x32,                   //     Usage (Z)   left trigger
-    0x09, 0x35,                   //     Usage (Rz)  right trigger
-    0x15, 0x00,                   //     Logical Minimum (0)
-    0x26, 0xFF, 0x7F,             //     Logical Maximum (32767)
-    0x75, 0x10,                   //     Report Size (16)
-    0x95, 0x02,                   //     Report Count (2)
-    0x81, 0x02,                   //     Input (Data, Variable, Absolute)
-    0x05, 0x09,                   //     Usage Page (Buttons)
-    0x19, 0x01,                   //     Usage Minimum (1)
-    0x29, 0x10,                   //     Usage Maximum (16)
-    0x15, 0x00,                   //     Logical Minimum (0)
-    0x25, 0x01,                   //     Logical Maximum (1)
-    0x95, 0x10,                   //     Report Count (16)
-    0x75, 0x01,                   //     Report Size (1)
-    0x81, 0x02,                   //     Input (Data, Variable, Absolute)
-    0x05, 0x01,                   //     Usage Page (Generic Desktop)
-    0x09, 0x39,                   //     Usage (Hat switch)
-    0x15, 0x01,                   //     Logical Minimum (1)
-    0x25, 0x08,                   //     Logical Maximum (8)
-    0x75, 0x04,                   //     Report Size (4)
-    0x95, 0x01,                   //     Report Count (1)
-    0x81, 0x42,                   //     Input (Data, Variable, Null State)
-    0xC0,                         //   End Collection
-    0xC0,                         // End Collection
+pub const BTN_A: u16 = 0x130;
+pub const BTN_B: u16 = 0x131;
+pub const BTN_X: u16 = 0x133;
+pub const BTN_Y: u16 = 0x134;
+pub const BTN_TL: u16 = 0x136;
+pub const BTN_TR: u16 = 0x137;
+pub const BTN_SELECT: u16 = 0x13a;
+pub const BTN_START: u16 = 0x13b;
+pub const BTN_MODE: u16 = 0x13c;
+pub const BTN_THUMBL: u16 = 0x13d;
+pub const BTN_THUMBR: u16 = 0x13e;
+
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
+pub const ABS_Z: u16 = 0x02;
+pub const ABS_RX: u16 = 0x03;
+pub const ABS_RY: u16 = 0x04;
+pub const ABS_RZ: u16 = 0x05;
+pub const ABS_HAT0X: u16 = 0x10;
+pub const ABS_HAT0Y: u16 = 0x11;
+
+/// The pad's keys; bit `i` of the report's button word is `KEYS[i]`.
+pub const KEYS: [u16; 11] = [
+    BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL,
+    BTN_THUMBR,
 ];
 
-// Button bits in report bytes 12-13 (scrcpy's sc_hid_gamepad_get_button_id).
-const SOUTH: u16 = 0x0001;
-const EAST: u16 = 0x0002;
-const WEST: u16 = 0x0008;
-const NORTH: u16 = 0x0010;
-const LEFT_SHOULDER: u16 = 0x0040;
-const RIGHT_SHOULDER: u16 = 0x0080;
-const BACK: u16 = 0x0400;
-const START: u16 = 0x0800;
-const GUIDE: u16 = 0x1000;
-const LEFT_STICK: u16 = 0x2000;
-const RIGHT_STICK: u16 = 0x4000;
+/// An absolute axis: code, minimum, maximum, fuzz, flat (as xpad sets them,
+/// with the Xbox One trigger range).
+pub struct Axis {
+    pub code: u16,
+    pub min: i32,
+    pub max: i32,
+    pub fuzz: i32,
+    pub flat: i32,
+}
 
-/// Hat switch value: 0 centred, 1 up, then clockwise to 8 up-left.
-fn hat(up: bool, down: bool, left: bool, right: bool) -> u8 {
-    match (up, down, left, right) {
-        (true, _, true, _) => 8,
-        (true, _, _, true) => 2,
-        (true, _, _, _) => 1,
-        (_, true, true, _) => 6,
-        (_, true, _, true) => 4,
-        (_, true, _, _) => 5,
-        (_, _, true, _) => 7,
-        (_, _, _, true) => 3,
-        _ => 0,
+const fn stick(code: u16) -> Axis {
+    Axis {
+        code,
+        min: -32768,
+        max: 32767,
+        fuzz: 16,
+        flat: 128,
+    }
+}
+const fn trigger(code: u16) -> Axis {
+    Axis {
+        code,
+        min: 0,
+        max: 1023,
+        fuzz: 0,
+        flat: 0,
+    }
+}
+const fn hat(code: u16) -> Axis {
+    Axis {
+        code,
+        min: -1,
+        max: 1,
+        fuzz: 0,
+        flat: 0,
     }
 }
 
-/// Signed axis (positive = right/down) to the descriptor's 0..=65535 range.
-fn axis(v: i32) -> u16 {
-    (v.clamp(-32768, 32767) + 0x8000) as u16
+/// The pad's axes, in report order.
+pub const AXES: [Axis; 8] = [
+    stick(ABS_X),
+    stick(ABS_Y),
+    stick(ABS_RX),
+    stick(ABS_RY),
+    trigger(ABS_Z),
+    trigger(ABS_RZ),
+    hat(ABS_HAT0X),
+    hat(ABS_HAT0Y),
+];
+
+/// Report: button word (u16 LE) then the 8 axes as i16 LE, in [`AXES`] order.
+pub const REPORT_SIZE: usize = 2 + 2 * AXES.len();
+
+/// The pad state as the helper writes it: key states and axis values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct State {
+    pub buttons: u16,
+    pub axes: [i32; AXES.len()],
 }
 
-/// Build the 15-byte HID report for a GIP input state plus the guide button.
+/// Build the report for a GIP input state plus the guide button.
 pub fn report(input: &gip::Input, guide: bool) -> [u8; REPORT_SIZE] {
     use gip::Buttons as B;
     let b = input.buttons;
     let map = [
-        (B::A, SOUTH),
-        (B::B, EAST),
-        (B::X, WEST),
-        (B::Y, NORTH),
-        (B::LB, LEFT_SHOULDER),
-        (B::RB, RIGHT_SHOULDER),
-        (B::VIEW, BACK),
-        (B::MENU, START),
-        (B::LEFT_STICK, LEFT_STICK),
-        (B::RIGHT_STICK, RIGHT_STICK),
+        (B::A, BTN_A),
+        (B::B, BTN_B),
+        (B::X, BTN_X),
+        (B::Y, BTN_Y),
+        (B::LB, BTN_TL),
+        (B::RB, BTN_TR),
+        (B::VIEW, BTN_SELECT),
+        (B::MENU, BTN_START),
+        (B::LEFT_STICK, BTN_THUMBL),
+        (B::RIGHT_STICK, BTN_THUMBR),
     ];
+    let bit = |key: u16| 1u16 << KEYS.iter().position(|&k| k == key).unwrap();
     let mut buttons = map
         .iter()
         .filter(|(g, _)| b.has(*g))
-        .fold(0u16, |acc, (_, h)| acc | h);
+        .fold(0u16, |acc, (_, k)| acc | bit(*k));
     if guide {
-        buttons |= GUIDE;
+        buttons |= bit(BTN_MODE);
     }
-    let trigger = |t: u16| (t as u32 * 32767 / 1023) as u16;
-
+    let dir = |neg: bool, pos: bool| pos as i16 - neg as i16;
+    // GIP sticks are positive-up; evdev (like xpad) is positive-down.
+    let axes: [i16; AXES.len()] = [
+        input.left_x,
+        flip(input.left_y),
+        input.right_x,
+        flip(input.right_y),
+        input.left_trigger.min(1023) as i16,
+        input.right_trigger.min(1023) as i16,
+        dir(b.has(B::DPAD_LEFT), b.has(B::DPAD_RIGHT)),
+        dir(b.has(B::DPAD_UP), b.has(B::DPAD_DOWN)),
+    ];
     let mut r = [0u8; REPORT_SIZE];
-    // GIP sticks are positive-up; the HID report (like SDL) is positive-down.
-    r[0..2].copy_from_slice(&axis(input.left_x as i32).to_le_bytes());
-    r[2..4].copy_from_slice(&axis(-(input.left_y as i32)).to_le_bytes());
-    r[4..6].copy_from_slice(&axis(input.right_x as i32).to_le_bytes());
-    r[6..8].copy_from_slice(&axis(-(input.right_y as i32)).to_le_bytes());
-    r[8..10].copy_from_slice(&trigger(input.left_trigger).to_le_bytes());
-    r[10..12].copy_from_slice(&trigger(input.right_trigger).to_le_bytes());
-    r[12..14].copy_from_slice(&buttons.to_le_bytes());
-    r[14] = hat(
-        b.has(B::DPAD_UP),
-        b.has(B::DPAD_DOWN),
-        b.has(B::DPAD_LEFT),
-        b.has(B::DPAD_RIGHT),
-    );
+    r[0..2].copy_from_slice(&buttons.to_le_bytes());
+    for (i, a) in axes.iter().enumerate() {
+        r[2 + 2 * i..4 + 2 * i].copy_from_slice(&a.to_le_bytes());
+    }
     r
+}
+
+/// Invert a stick axis: up (positive in GIP) becomes negative. `i16::MIN`
+/// (full down) maps to the maximum.
+fn flip(v: i16) -> i16 {
+    v.checked_neg().unwrap_or(i16::MAX)
+}
+
+/// Decode a report; `None` if it has the wrong size.
+pub fn decode(r: &[u8]) -> Option<State> {
+    if r.len() != REPORT_SIZE {
+        return None;
+    }
+    let mut s = State {
+        buttons: u16::from_le_bytes([r[0], r[1]]),
+        ..Default::default()
+    };
+    for (i, (v, a)) in s.axes.iter_mut().zip(AXES.iter()).enumerate() {
+        let raw = i16::from_le_bytes([r[2 + 2 * i], r[3 + 2 * i]]) as i32;
+        *v = raw.clamp(a.min, a.max);
+    }
+    Some(s)
 }
 
 /// The report for a pad at rest (sticks centred, nothing pressed).
@@ -147,11 +191,13 @@ mod tests {
     use super::*;
     use crate::gip::{Buttons, Input};
 
+    fn key(s: &State, k: u16) -> bool {
+        s.buttons & (1 << KEYS.iter().position(|&x| x == k).unwrap()) != 0
+    }
+
     #[test]
     fn neutral_is_centred() {
-        let r = neutral_report();
-        assert_eq!(&r[0..8], &[0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80]);
-        assert_eq!(&r[8..], &[0; 7]);
+        assert_eq!(decode(&neutral_report()), Some(State::default()));
     }
 
     #[test]
@@ -162,11 +208,12 @@ mod tests {
             left_y: 32767, // full up
             ..Default::default()
         };
-        let r = report(&input, true);
-        assert_eq!(u16::from_le_bytes([r[12], r[13]]), SOUTH | START | GUIDE);
-        assert_eq!(r[14], 2); // up-right
-        assert_eq!(u16::from_le_bytes([r[10], r[11]]), 32767);
-        assert_eq!(u16::from_le_bytes([r[2], r[3]]), 1); // up = near 0
+        let s = decode(&report(&input, true)).unwrap();
+        assert!(key(&s, BTN_A) && key(&s, BTN_START) && key(&s, BTN_MODE));
+        assert!(!key(&s, BTN_B) && !key(&s, BTN_SELECT));
+        assert_eq!(s.axes[1], -32767); // up is negative
+        assert_eq!(s.axes[5], 1023);
+        assert_eq!((s.axes[6], s.axes[7]), (1, -1)); // right, up
     }
 
     #[test]
@@ -175,9 +222,11 @@ mod tests {
             left_y: i16::MIN,
             ..Default::default()
         };
-        assert_eq!(
-            u16::from_le_bytes(report(&input, false)[2..4].try_into().unwrap()),
-            65535
-        );
+        assert_eq!(decode(&report(&input, false)).unwrap().axes[1], 32767);
+    }
+
+    #[test]
+    fn wrong_size_is_rejected() {
+        assert_eq!(decode(&[0; 3]), None);
     }
 }

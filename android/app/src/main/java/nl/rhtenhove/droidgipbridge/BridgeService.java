@@ -20,6 +20,9 @@ import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.view.InputDevice;
 import android.util.Log;
 
 /**
@@ -50,13 +53,28 @@ public class BridgeService extends Service {
     private UsbDevice device;
     private UsbDeviceConnection connection;
     private UsbInterface claimed;
+    /**
+     * GIP power mode sent when the device goes to sleep. "Sleep", not "off"
+     * (0x04): the 8BitDo restarts and reconnects on "off", but stays off on
+     * "sleep" until its Xbox button is pressed.
+     */
+    private static final int POWER_SLEEP = 0x01;
+
     private long session;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
-            if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                // The device is going to sleep: switch the controller off too,
+                // as a console does. Its receiver then leaves the USB bus until
+                // the controller is switched on again.
+                if (session != 0) {
+                    Log.i(TAG, "going to sleep, switching the controller off");
+                    Bridge.nativePower(session, POWER_SLEEP);
+                }
+            } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                 UsbDevice gone = Build.VERSION.SDK_INT >= 33
                         ? intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class)
                         : legacyDevice(intent);
@@ -93,6 +111,7 @@ public class BridgeService extends Service {
         filter.addAction(ACTION_PERMISSION);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -102,6 +121,16 @@ public class BridgeService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && intent.getBooleanExtra("stop", false)) {
+            // Before an update: end the session cleanly (USB released, audio
+            // and rumble stopped, virtual pad removed) instead of having the
+            // package manager kill the process in the middle of it.
+            goForeground(); // a foreground-service start must call this
+            stopSession("stopped");
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (intent != null && intent.hasExtra("token")) {
             prefs().edit()
                     .putString("token", intent.getStringExtra("token"))
@@ -121,7 +150,43 @@ public class BridgeService extends Service {
                 Log.w(TAG, "tone request rejected");
             }
         }
+        if (intent != null && intent.hasExtra("power")) {
+            // Test command: --ei power <GIP power mode>
+            if (session == 0 || !Bridge.nativePower(session, intent.getIntExtra("power", POWER_SLEEP))) {
+                Log.w(TAG, "power mode request rejected");
+            }
+        }
+        if (intent != null && intent.hasExtra("rumble")) {
+            testRumble(intent.getIntExtra("rumble", 500));
+        }
         return START_STICKY;
+    }
+
+    /**
+     * Vibrate the virtual pad through Android's input device vibrator, as a
+     * game would: tests the whole path (system, helper, app, controller).
+     */
+    private void testRumble(int ms) {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice dev = InputDevice.getDevice(id);
+            if (dev == null || dev.getVendorId() != 0x045e || dev.getProductId() != 0x028e) {
+                continue;
+            }
+            Vibrator v = Build.VERSION.SDK_INT >= 31
+                    ? dev.getVibratorManager().getDefaultVibrator()
+                    : legacyVibrator(dev);
+            if (v.hasVibrator()) {
+                Log.i(TAG, "test rumble for " + ms + " ms on " + dev.getName());
+                v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+                return;
+            }
+        }
+        Log.w(TAG, "test rumble: no virtual pad with a vibrator");
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Vibrator legacyVibrator(InputDevice dev) {
+        return dev.getVibrator();
     }
 
     private SharedPreferences prefs() {
@@ -145,7 +210,7 @@ public class BridgeService extends Service {
     }
 
     /** The first interface of a GIP device: class 255, subclass 71, protocol 208. */
-    private static UsbInterface gipInterface(UsbDevice d) {
+    static UsbInterface gipInterface(UsbDevice d) {
         for (int i = 0; i < d.getInterfaceCount(); i++) {
             UsbInterface intf = d.getInterface(i);
             if (intf.getInterfaceClass() == UsbConstants.USB_CLASS_VENDOR_SPEC
@@ -163,7 +228,7 @@ public class BridgeService extends Service {
      * receiver. These start in Xbox 360 mode and switch to GIP only once the
      * host greets them like a Windows or newer Linux Xbox 360 driver does.
      */
-    private static UsbInterface xbox360Interface(UsbDevice d) {
+    static UsbInterface xbox360Interface(UsbDevice d) {
         if (d.getVendorId() != VENDOR_8BITDO) {
             return null;
         }

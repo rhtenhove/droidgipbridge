@@ -1,9 +1,10 @@
 //! droidgipbridge-helper: owns the virtual gamepad.
 //!
 //! Android only lets system processes and the shell user (uid 2000, which is in
-//! the `uhid` group) create input devices, while only an app may open a USB
-//! device. So the app reads the controller and this helper, started once per
-//! boot through adb, turns its reports into a virtual pad.
+//! the `uhid` group that owns `/dev/uinput`) create input devices, while only
+//! an app may open a USB device. So the app reads the controller and this
+//! helper, started once per boot through adb, turns its reports into a virtual
+//! pad, and passes the pad's rumble back to the app.
 //!
 //! It listens on 127.0.0.1 and serves one client at a time. The first frame
 //! must be HELLO with the token from `--token-file`; any app could otherwise
@@ -16,96 +17,32 @@
 //!
 //! Usage: droidgipbridge-helper --token-file <path> [--port N]
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+mod uinput;
+
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use droidgipbridge_protocol::{vpad, wire};
+use droidgipbridge_protocol::wire;
 
-const UHID_DESTROY: u32 = 1;
-const UHID_CREATE2: u32 = 11;
-const UHID_INPUT2: u32 = 12;
-/// sizeof(struct uhid_event): u32 type + the largest union member
-/// (struct uhid_create2_req, 4372 bytes).
-const UHID_EVENT_SIZE: usize = 4 + 4372;
+use uinput::Pad;
+
+/// The client connection's sending half, shared by the threads that send to
+/// it (audio, rumble) so their frames never interleave.
+#[derive(Clone)]
+struct ToClient(Arc<Mutex<TcpStream>>);
+
+impl ToClient {
+    fn send(&self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        wire::write_frame(&mut *self.0.lock().unwrap(), kind, payload)
+    }
+}
 
 fn log(msg: impl AsRef<str>) {
     eprintln!("droidgipbridge-helper: {}", msg.as_ref());
-}
-
-/// One virtual pad on /dev/uhid; destroyed on drop.
-struct Pad {
-    uhid: File,
-}
-
-impl Pad {
-    fn create() -> io::Result<Pad> {
-        let uhid = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open("/dev/uhid")?;
-        let mut pad = Pad { uhid };
-
-        // struct uhid_create2_req: name[128] phys[64] uniq[64] rd_size u16
-        // bus u16 vendor u32 product u32 version u32 country u32 rd_data[4096]
-        let mut ev = vec![0u8; UHID_EVENT_SIZE];
-        ev[0..4].copy_from_slice(&UHID_CREATE2.to_le_bytes());
-        let req = &mut ev[4..];
-        req[..vpad::NAME.len()].copy_from_slice(vpad::NAME.as_bytes());
-        let phys = b"droidgipbridge";
-        req[128..128 + phys.len()].copy_from_slice(phys);
-        let o = 128 + 64 + 64;
-        req[o..o + 2].copy_from_slice(&(vpad::REPORT_DESCRIPTOR.len() as u16).to_le_bytes());
-        req[o + 2..o + 4].copy_from_slice(&vpad::BUS.to_le_bytes());
-        req[o + 4..o + 8].copy_from_slice(&vpad::VENDOR.to_le_bytes());
-        req[o + 8..o + 12].copy_from_slice(&vpad::PRODUCT.to_le_bytes());
-        // version and country stay 0
-        let rd = o + 20;
-        req[rd..rd + vpad::REPORT_DESCRIPTOR.len()].copy_from_slice(vpad::REPORT_DESCRIPTOR);
-        pad.uhid.write_all(&ev)?;
-        pad.input(&vpad::neutral_report())?;
-        Ok(pad)
-    }
-
-    fn input(&mut self, report: &[u8]) -> io::Result<()> {
-        if report.len() != vpad::REPORT_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bad report size",
-            ));
-        }
-        let mut ev = vec![0u8; UHID_EVENT_SIZE];
-        ev[0..4].copy_from_slice(&UHID_INPUT2.to_le_bytes());
-        ev[4..6].copy_from_slice(&(report.len() as u16).to_le_bytes());
-        ev[6..6 + report.len()].copy_from_slice(report);
-        self.uhid.write_all(&ev)?;
-        self.drain();
-        Ok(())
-    }
-
-    /// The kernel queues START/OPEN/CLOSE/OUTPUT events for us; nothing here
-    /// needs them yet (rumble would), but the queue must not fill up.
-    fn drain(&mut self) {
-        let mut buf = vec![0u8; UHID_EVENT_SIZE];
-        while let Ok(n) = self.uhid.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-        }
-    }
-}
-
-impl Drop for Pad {
-    fn drop(&mut self) {
-        let mut ev = vec![0u8; UHID_EVENT_SIZE];
-        ev[0..4].copy_from_slice(&UHID_DESTROY.to_le_bytes());
-        let _ = self.uhid.write_all(&ev);
-    }
 }
 
 const APP_PACKAGE: &str = "nl.rhtenhove.droidgipbridge";
@@ -139,7 +76,7 @@ struct Capture {
 }
 
 impl Capture {
-    fn start(mut client: TcpStream) -> io::Result<Capture> {
+    fn start(client: ToClient) -> io::Result<Capture> {
         let apk = apk_path()?;
         let mut child = Command::new("app_process")
             .env("CLASSPATH", apk)
@@ -158,7 +95,7 @@ impl Capture {
                     }
                     break;
                 }
-                if wire::write_frame(&mut client, wire::AUDIO_PCM, &buf).is_err() {
+                if client.send(wire::AUDIO_PCM, &buf).is_err() {
                     break; // client gone; the capture is stopped on drop
                 }
             }
@@ -189,7 +126,26 @@ impl Drop for Capture {
     }
 }
 
-fn serve(mut stream: TcpStream, token: &[u8]) -> io::Result<()> {
+/// Where rumble from the pad goes: the current client, if any.
+type RumbleSink = Arc<Mutex<Option<ToClient>>>;
+
+/// The virtual pad lives as long as the helper. A client that goes away, or
+/// asks for PAD_DESTROY, only returns it to rest: removing a pad that has
+/// rumbled locked up a Shield TV's kernel (see the uinput module).
+struct Shared {
+    pad: Option<Pad>,
+    rumble_to: RumbleSink,
+}
+
+impl Shared {
+    fn idle(&mut self) {
+        if let Some(p) = self.pad.as_mut() {
+            let _ = p.input(&droidgipbridge_protocol::vpad::neutral_report());
+        }
+    }
+}
+
+fn serve(mut stream: TcpStream, token: &[u8], shared: &mut Shared) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let (kind, payload) = wire::read_frame(&mut stream)?;
@@ -199,34 +155,60 @@ fn serve(mut stream: TcpStream, token: &[u8]) -> io::Result<()> {
     stream.set_read_timeout(None)?;
     log("client authenticated");
 
-    let mut pad: Option<Pad> = None;
+    let to_client = ToClient(Arc::new(Mutex::new(stream.try_clone()?)));
+    *shared.rumble_to.lock().unwrap() = Some(to_client.clone());
     let mut capture: Option<Capture> = None;
+    let result = serve_frames(&mut stream, &to_client, shared, &mut capture);
+    drop(capture);
+    *shared.rumble_to.lock().unwrap() = None;
+    shared.idle();
+    log("client gone, virtual pad at rest");
+    result
+}
+
+fn serve_frames(
+    stream: &mut TcpStream,
+    to_client: &ToClient,
+    shared: &mut Shared,
+    capture: &mut Option<Capture>,
+) -> io::Result<()> {
     loop {
-        let (kind, payload) = match wire::read_frame(&mut stream) {
+        let (kind, payload) = match wire::read_frame(stream) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         };
         match kind {
             wire::PAD_CREATE => {
-                drop(pad.take()); // destroy any previous pad first
-                pad = Some(Pad::create()?);
-                log("virtual pad created");
+                if shared.pad.is_some() {
+                    shared.idle();
+                    log("virtual pad in use again");
+                } else {
+                    let sink = shared.rumble_to.clone();
+                    shared.pad = Some(Pad::create(move |(strong, weak)| {
+                        let mut p = [0u8; 4];
+                        p[..2].copy_from_slice(&strong.to_le_bytes());
+                        p[2..].copy_from_slice(&weak.to_le_bytes());
+                        if let Some(c) = sink.lock().unwrap().as_ref() {
+                            let _ = c.send(wire::RUMBLE, &p);
+                        }
+                    })?);
+                    log("virtual pad created");
+                }
             }
             wire::PAD_REPORT => {
-                if let Some(p) = pad.as_mut() {
+                if let Some(p) = shared.pad.as_mut() {
                     p.input(&payload)?;
                 }
             }
             wire::PAD_DESTROY => {
-                if pad.take().is_some() {
-                    log("virtual pad destroyed");
-                }
+                shared.idle();
+                log("virtual pad at rest");
             }
             wire::AUDIO_START => {
                 if capture.is_none() {
-                    match Capture::start(stream.try_clone()?) {
-                        Ok(c) => capture = Some(c),
+                    match Capture::start(to_client.clone()) {
+                        Ok(c) => *capture = Some(c),
                         Err(e) => log(format!("audio capture failed to start: {e}")),
                     }
                 }
@@ -235,11 +217,6 @@ fn serve(mut stream: TcpStream, token: &[u8]) -> io::Result<()> {
             other => log(format!("ignoring frame type {other}")),
         }
     }
-    drop(capture);
-    if pad.is_some() {
-        log("client gone, virtual pad destroyed");
-    }
-    Ok(())
 }
 
 fn main() {
@@ -268,11 +245,15 @@ fn main() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .unwrap_or_else(|e| fatal(format!("listening on 127.0.0.1:{port}: {e}")));
     log(format!("listening on 127.0.0.1:{port}"));
+    let mut shared = Shared {
+        pad: None,
+        rumble_to: Arc::default(),
+    };
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
                 let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-                if let Err(e) = serve(s, &token) {
+                if let Err(e) = serve(s, &token, &mut shared) {
                     log(format!("client {peer}: {e}"));
                 }
             }

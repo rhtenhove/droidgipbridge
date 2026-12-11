@@ -1,7 +1,10 @@
 #!/bin/sh
-# Install or update droidgipbridge on an Android device over adb, then
-# (re)start the helper. After a reboot of the device, the helper only needs
-# starting again:
+# Install or update droidgipbridge on an Android device over adb.
+#
+# A running helper is never stopped: it owns the virtual pad, and removing a
+# pad that has rumbled can lock up the device's kernel (it did on a Shield TV).
+# A changed helper binary is put in place and runs from the next boot; reboot
+# the device to use it now. After a reboot the helper only needs starting:
 #   adb -s <serial> shell sh /data/local/tmp/droidgipbridge/droidgipbridge.sh ensure
 #
 # Usage: scripts/deploy <adb serial>     e.g. scripts/deploy 192.0.2.10:5555
@@ -19,15 +22,31 @@ dev() { adb -s "$serial" "$@"; }
 [ -x "$helper" ] && [ -f "$apk" ] || die "build first: scripts/build"
 dev get-state > /dev/null 2>&1 || die "no adb device $serial (adb connect $serial ?)"
 
+pkg=nl.rhtenhove.droidgipbridge
+# End the app's session cleanly first, instead of the update killing it in the
+# middle of USB transfers.
+if dev shell "pm path $pkg" > /dev/null 2>&1; then
+    dev shell "am start-foreground-service -n $pkg/.BridgeService --ez stop true" > /dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        dev shell "dumpsys activity services $pkg/.BridgeService" | grep -q ServiceRecord || break
+        sleep 0.5
+    done
+fi
 dev install -r "$apk" > /dev/null
 dev shell "mkdir -p $dir && chmod 711 $dir"
-# Stop the running helper before replacing its binary.
-if dev shell "[ -f $dir/droidgipbridge.sh ]"; then
-    dev shell "sh $dir/droidgipbridge.sh stop" > /dev/null
-fi
-dev push "$helper" "$dir/droidgipbridge-helper" > /dev/null
 dev push "$root/scripts/device/droidgipbridge.sh" "$dir/droidgipbridge.sh" > /dev/null
-dev shell "chmod 755 $dir/droidgipbridge-helper $dir/droidgipbridge.sh"
-dev shell "sh $dir/droidgipbridge.sh restart"
+dev shell "chmod 755 $dir/droidgipbridge.sh"
+
+local_sum=$(sha256sum "$helper" | cut -d' ' -f1)
+device_sum=$(dev shell "sha256sum $dir/droidgipbridge-helper 2>/dev/null" | cut -d' ' -f1)
+if [ "$local_sum" != "$device_sum" ]; then
+    # Renaming over the binary works while the old one runs.
+    dev push "$helper" "$dir/droidgipbridge-helper.new" > /dev/null
+    dev shell "chmod 755 $dir/droidgipbridge-helper.new && mv $dir/droidgipbridge-helper.new $dir/droidgipbridge-helper"
+    if dev shell "pidof droidgipbridge-helper" > /dev/null; then
+        echo "deploy: helper updated on disk; the running one stays until the next reboot"
+    fi
+fi
+dev shell "sh $dir/droidgipbridge.sh ensure"
 echo "helper log: adb -s $serial shell cat $dir/helper.log"
 echo "app log:    adb -s $serial logcat -s droidgipbridge"

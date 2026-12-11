@@ -240,6 +240,7 @@ pub fn find_iso_interface(desc: &[u8]) -> Option<IsoInterface> {
     found.filter(|f| f.out_ep != 0)
 }
 
+#[derive(Clone, Copy)]
 pub struct Usb {
     pub fd: i32,
     pub ep_in: u8,

@@ -5,8 +5,6 @@ Parts are adapted from scrcpy (https://github.com/Genymobile/scrcpy),
 Copyright (C) 2018 Genymobile, Copyright (C) 2018-2026 Romain Vimont,
 licensed under the Apache License, Version 2.0:
 
-- The virtual gamepad's HID report descriptor and report layout
-  (crates/protocol/src/vpad.rs), ported from app/src/hid/hid_gamepad.c.
 - The runtime set-up for recording as the shell user and the Android 11
   foreground workaround (android/app/src/main/java/nl/rhtenhove/
   droidgipbridge/Capture.java), adapted from server/src/main/java/com/

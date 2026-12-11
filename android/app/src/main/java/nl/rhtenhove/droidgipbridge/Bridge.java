@@ -20,4 +20,7 @@ final class Bridge {
 
     /** Play a sine tone into the controller's headset jack. */
     static native boolean nativeTone(long handle, int freq, int ms);
+
+    /** Set the controller's GIP power mode (0x04 is off). */
+    static native boolean nativePower(long handle, int mode);
 }

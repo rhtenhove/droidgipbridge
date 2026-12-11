@@ -3,7 +3,9 @@
 //! Java calls `Bridge.nativeStart(fd, epIn, epOut, port, token)` once it has
 //! opened the controller and claimed its GIP interface, and `nativeStop(handle)`
 //! when the controller goes away. `nativeTone(handle, freq, ms)` plays a test
-//! tone into the headset jack. The methods are bound in `JNI_OnLoad`, so the
+//! tone into the headset jack; `nativePower(handle, mode)` sets the pad's GIP
+//! power mode.
+//! The methods are bound in `JNI_OnLoad`, so the
 //! Java class name appears only there.
 
 pub mod audio;
@@ -106,6 +108,23 @@ extern "system" fn native_tone<'local>(
         .is_ok()
 }
 
+extern "system" fn native_power<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    mode: jint,
+) -> jboolean {
+    if handle == 0 || !(0..=0xff).contains(&mode) {
+        return false;
+    }
+    // SAFETY: as in native_tone.
+    let running = unsafe { &*(handle as *const Running) };
+    running
+        .commands
+        .send(session::Command::Power(mode as u8))
+        .is_ok()
+}
+
 /// Binds Bridge's native methods. Runs on the thread that called
 /// System.loadLibrary, whose class loader can see the app's classes.
 ///
@@ -143,6 +162,11 @@ pub unsafe extern "system" fn JNI_OnLoad(
                 jni_str!("nativeTone"),
                 jni_str!("(JII)Z"),
                 native_tone as *mut c_void,
+            ),
+            NativeMethod::from_raw_parts(
+                jni_str!("nativePower"),
+                jni_str!("(JI)Z"),
+                native_power as *mut c_void,
             ),
         ]
     };

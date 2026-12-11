@@ -9,8 +9,9 @@ for Xbox on its 2.4 GHz dongle, playing Amazon Luna. Any device that speaks
 GIP over USB (USB interface class 255, subclass 71, protocol 208) should work.
 
 **Status:** works on a Shield TV (Android 11) with the 8BitDo receiver, in
-Amazon Luna: controller input, and the device's sound in headphones plugged
-into the controller's 3.5 mm jack.
+Amazon Luna: controller input, rumble, the device's sound in headphones
+plugged into the controller's 3.5 mm jack, and the controller switching off
+when the device goes to sleep.
 
 ## Why
 
@@ -23,10 +24,10 @@ into the controller's 3.5 mm jack.
 ## How it works
 
 ```
- controller ──2.4G/USB──▶ app (USB host API) ──127.0.0.1──▶ helper ──/dev/uhid──▶ Android input
-                           crates/bridge                    crates/helper        "Microsoft X-Box 360 Pad"
-                           GIP: power on, read,                                  045e:028e, USB bus,
-                           acknowledge                                           external
+ controller ◀─2.4G/USB─▶ app (USB host API) ◀─127.0.0.1─▶ helper ◀─/dev/uinput─▶ Android input
+                           crates/bridge                    crates/helper          "Microsoft X-Box 360 Pad"
+                           GIP: power, input,                                      045e:028e, USB bus,
+                           rumble, audio                                           external, rumble
 ```
 
 Android splits the two privileges this needs:
@@ -35,14 +36,38 @@ Android splits the two privileges this needs:
   (`android/`, a thin Java shell around `crates/bridge`) finds any GIP device,
   claims its interface and drives the protocol from Rust on the usbfs file
   descriptor Android hands it.
-- **Creating an input device** needs `/dev/uhid`, which only system processes
-  and the shell user (uid 2000) may open. The helper (`crates/helper`) runs as
-  the shell user, started through adb, and turns the app's reports into a
-  virtual pad.
+- **Creating an input device** needs `/dev/uinput` (or `/dev/uhid`), which
+  only system processes and the shell user (uid 2000, group `uhid`) may open.
+  The helper (`crates/helper`) runs as the shell user, started through adb,
+  and turns the app's reports into a virtual pad.
 
-The virtual pad copies scrcpy's HID gamepad (identity `045e:028e`, report
-descriptor and layout), but on the USB bus instead of the virtual bus, so
-Android applies its stock Xbox 360 key layout and treats the pad as external.
+The virtual pad is a uinput device that looks like Linux's xpad driver
+handling a wired Xbox 360 pad: identity `045e:028e` on the USB bus, xpad's
+key and axis codes. Android then applies its stock Xbox 360 key layout (which
+was written for xpad) and treats the pad as external.
+
+The pad also offers `FF_RUMBLE`, which is how Android vibrates a gamepad
+(`InputDevice.getVibrator()`; Amazon Luna uses it). Android uploads and plays
+the effect on the input device; uinput hands both to the helper, which tells
+the app, which sends GIP rumble (command `0x09`) to the controller. A uhid pad
+under the kernel's generic HID driver cannot offer force feedback, which is
+why this is uinput. On Android 11 rumble is on or off for a duration at a fixed
+strength; variable strength arrived in Android 12.
+
+The helper creates the pad once and keeps it until it exits; when the
+controller goes away the pad only returns to rest. On a Shield TV (Linux
+4.9.141-tegra), removing a pad that had rumbled locked the whole device up
+(watchdog hard lockup) every time, whether through `UI_DEV_DESTROY` or by
+closing the uinput file. Android keeps its uploaded effect until it closes the
+input device, and the erase that removal triggers runs into an old uinput bug
+(compare Linux 4.13's "Input: uinput - avoid FF flush when destroying
+device"). So `scripts/deploy` never stops a running helper: a new helper binary
+runs from the next reboot.
+
+When the device goes to sleep (screen off), the app sets the controller's GIP
+power mode to sleep (`0x01`), and the controller switches off as it would
+with a console. The 8BitDo restarts and reconnects on power mode "off"
+(`0x04`), so that one is not used.
 
 Some receivers (8BitDo's, at least) first enumerate in Xbox 360 mode
 (`2dc8:2053`) and only switch to GIP (`2dc8:2072`) once the host greets them
@@ -96,12 +121,15 @@ scripts/build       # helper binary + debug APK
 
 ```sh
 adb connect <device-ip>:5555        # network debugging on the device
-scripts/deploy <device-ip>:5555     # install or update, then start the helper
+scripts/deploy <device-ip>:5555     # install or update; starts the helper if not running
 ```
 
 Then plug the controller or receiver into the device. Android offers to open
-droidgipbridge; tick "always" so the USB permission sticks. The app's screen
-and `adb logcat -s droidgipbridge` show the status.
+droidgipbridge; tick "always" so the USB permission sticks. Android applies
+that choice only when a device is plugged in, so after a reboot with the
+receiver already in place the device script grants the app access itself (the
+shell user holds `MANAGE_USB`; `UsbGrant.java`). The app's screen and
+`adb logcat -s droidgipbridge` show the status.
 
 The helper does not survive a reboot of the device: only adb can start it.
 Everything it needs stays in `/data/local/tmp/droidgipbridge/`, so after a
@@ -116,7 +144,8 @@ It starts the helper only when it is not running and prints one status line,
 `pad=1` means a controller is connected and bridged. That makes it easy to run
 from anything with adb access on a timer, such as Home Assistant's Android
 Debug Bridge integration (`androidtv.adb_command`), and to track the state.
-`restart`, `stop` and `status` do what they say.
+`status` only reports. `restart` and `stop` remove the virtual pad, which can
+lock up the kernel if it has rumbled (see above): reboot the device instead.
 
 ## Security notes
 
@@ -129,13 +158,22 @@ Debug Bridge integration (`androidtv.adb_command`), and to track the state.
 
 ## Roadmap
 
-Done: controller input; the device's sound in the controller's headphone jack
-(a test tone too:
-`adb shell am start-foreground-service -n nl.rhtenhove.droidgipbridge/.BridgeService --ei tone 3000 [--ei freq 440]`).
+Done: controller input; rumble; the device's sound in the controller's
+headphone jack; switching the controller off when the device sleeps.
+
+Test commands, all sent to the service
+(`adb shell am start-foreground-service -n nl.rhtenhove.droidgipbridge/.BridgeService <extras>`):
+
+- `--ei tone 3000 [--ei freq 440]`: a sine tone in the headphone jack.
+- `--ei rumble 1000`: vibrate the virtual pad through Android's input device
+  vibrator, as a game would.
+- `--ei power <mode>`: set the controller's GIP power mode.
+- `--ez stop true`: end the session cleanly (`scripts/deploy` does this before
+  an update).
 
 Next:
 
-- Rumble (uhid OUTPUT events to GIP command 0x09) and the extra buttons.
+- The trigger rumble motors and the extra buttons.
 - The headset microphone (the pad's isochronous IN endpoint already delivers
   data).
 - The headphone state is only known once the pad reports it: when it powers
@@ -144,16 +182,15 @@ Next:
 
 ## Credits
 
-- [scrcpy](https://github.com/Genymobile/scrcpy): the HID gamepad descriptor
-  and report layout, and the runtime set-up and Android 11 workaround for
-  recording as the shell user (Apache-2.0, see [NOTICE](NOTICE)); also the
-  shell-user helper approach.
+- [scrcpy](https://github.com/Genymobile/scrcpy): the runtime set-up and
+  Android 11 workaround for recording as the shell user (Apache-2.0, see
+  [NOTICE](NOTICE)); also the shell-user helper approach.
 - The Linux `xpad` and [xone](https://github.com/medusalix/xone) drivers, and
   Microsoft's MS-GIPUSB specification: GIP protocol details.
 - [wolverine-linux](https://github.com/salaroli/wolverine-linux): notes on the
   GIP headset audio bring-up.
 - [GhostPad](https://github.com/Foxnet-Lab/GhostPad): the idea of a rootless
-  uhid pad fed by an app.
+  virtual pad fed by an app.
 
 ## License
 

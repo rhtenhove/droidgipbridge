@@ -6,10 +6,13 @@
 //! captures the device's sound, which silences the device's own output, and
 //! the session streams it to the jack. Unplugging stops the capture, and the
 //! device plays its own sound again. A test tone can be played on request.
+//!
+//! Rumble requests from the system arrive from the helper and go straight to
+//! the pad from the link's reader thread, so they don't wait for a USB read.
 
 use std::io;
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -26,6 +29,36 @@ use crate::usb::{find_iso_interface, Device, IsoInterface, Read, Usb};
 pub enum Command {
     /// Play a sine tone into the headset jack.
     Tone { freq: f32, ms: u32 },
+    /// Set the pad's GIP power mode (to switch it off when the device sleeps).
+    Power(u8),
+}
+
+/// Sends rumble to the pad from outside the session loop.
+struct Rumbler {
+    usb: Usb,
+    seq: Arc<Sequence>,
+    client: Arc<AtomicU8>,
+    on: bool,
+}
+
+impl Rumbler {
+    /// Set both motors from system magnitudes (0-65535, scaled as xpad does).
+    fn set(&mut self, strong: u16, weak: u16) {
+        let on = strong != 0 || weak != 0;
+        if !on && !self.on {
+            return;
+        }
+        let pkt = gip::rumble(
+            self.client.load(Ordering::Relaxed),
+            self.seq.advance(),
+            (strong / 512) as u8,
+            (weak / 512) as u8,
+        );
+        match self.usb.write(&pkt) {
+            Ok(()) => self.on = on,
+            Err(e) => warn!("rumble failed: {e}"),
+        }
+    }
 }
 
 pub struct Config {
@@ -89,7 +122,7 @@ struct Link {
 }
 
 impl Link {
-    fn open(cfg: &Config, jitter: Arc<Jitter>) -> io::Result<Link> {
+    fn open(cfg: &Config, jitter: Arc<Jitter>, mut rumble: Rumbler) -> io::Result<Link> {
         let mut stream = TcpStream::connect_timeout(
             &(Ipv4Addr::LOCALHOST, cfg.port).into(),
             Duration::from_secs(1),
@@ -103,10 +136,16 @@ impl Link {
             .name("droidgipbridge-link".into())
             .spawn(move || {
                 while let Ok((kind, payload)) = wire::read_frame(&mut rx) {
-                    if kind == wire::AUDIO_PCM {
-                        jitter.push(&payload);
+                    match (kind, payload.as_slice()) {
+                        (wire::AUDIO_PCM, pcm) => jitter.push(pcm),
+                        (wire::RUMBLE, &[s0, s1, w0, w1]) => {
+                            rumble.set(u16::from_le_bytes([s0, s1]), u16::from_le_bytes([w0, w1]))
+                        }
+                        _ => {}
                     }
                 }
+                // Without the helper nobody will stop it.
+                rumble.set(0, 0);
                 alive2.store(false, Ordering::Relaxed);
             })?;
         Ok(Link {
@@ -157,9 +196,9 @@ impl Drop for Link {
 
 struct Session {
     usb: Usb,
-    seq: Sequence,
+    seq: Arc<Sequence>,
     /// The pad's own GIP client id (its headset speaks as another one).
-    client: u8,
+    client: Arc<AtomicU8>,
     iso: Option<IsoInterface>,
     audio: Audio,
     jitter: Arc<Jitter>,
@@ -169,7 +208,7 @@ struct Session {
 
 impl Session {
     fn send(&mut self, what: &str, msg: impl FnOnce(u8, u8) -> Vec<u8>) -> bool {
-        let pkt = msg(self.client, self.seq.advance());
+        let pkt = msg(self.client.load(Ordering::Relaxed), self.seq.advance());
         match self.usb.write(&pkt) {
             Ok(()) => true,
             Err(e) => {
@@ -207,7 +246,12 @@ impl Session {
                 let Some(iso) = self.iso else {
                     return;
                 };
-                match audio::Stream::start(self.usb.fd, self.client, iso, source) {
+                match audio::Stream::start(
+                    self.usb.fd,
+                    self.client.load(Ordering::Relaxed),
+                    iso,
+                    source,
+                ) {
                     Ok(s) => Audio::Playing(s, kind),
                     Err(e) => {
                         warn!("starting the audio stream failed: {e}");
@@ -285,8 +329,8 @@ pub fn run(usb: Usb, cfg: Config, stop: Arc<AtomicBool>, commands: Receiver<Comm
     }
     let mut s = Session {
         usb,
-        seq: Sequence::default(),
-        client: 0,
+        seq: Arc::default(),
+        client: Arc::default(),
         iso,
         audio: Audio::Idle,
         jitter: Arc::new(Jitter::default()),
@@ -313,7 +357,13 @@ pub fn run(usb: Usb, cfg: Config, stop: Arc<AtomicBool>, commands: Receiver<Comm
         }
         if link.is_none() && last_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             last_attempt = Some(Instant::now());
-            match Link::open(&cfg, s.jitter.clone()) {
+            let rumble = Rumbler {
+                usb: s.usb,
+                seq: s.seq.clone(),
+                client: s.client.clone(),
+                on: false,
+            };
+            match Link::open(&cfg, s.jitter.clone(), rumble) {
                 Ok(l) => {
                     info!("connected to helper on port {}", cfg.port);
                     link = Some(l);
@@ -335,6 +385,14 @@ pub fn run(usb: Usb, cfg: Config, stop: Arc<AtomicBool>, commands: Receiver<Comm
                         s.begin(Kind::Tone { freq, ms });
                     }
                 }
+                Command::Power(mode) => {
+                    info!("setting the pad's power mode to {mode:#04x}");
+                    if s.audio.kind() == Some(Kind::Live) {
+                        s.audio = Audio::Idle;
+                        s.live_stopped(Kind::Live, &mut link, false);
+                    }
+                    s.send("power mode", |c, q| gip::power(c, q, mode));
+                }
             }
         }
 
@@ -355,7 +413,7 @@ pub fn run(usb: Usb, cfg: Config, stop: Arc<AtomicBool>, commands: Receiver<Comm
                     msg.command,
                     gip::CMD_INPUT | gip::CMD_STATUS | gip::CMD_ANNOUNCE
                 ) {
-                    s.client = msg.client();
+                    s.client.store(msg.client(), Ordering::Relaxed);
                 }
                 if msg.wants_ack() {
                     if let Err(e) = s.usb.write(&gip::ack(msg.client(), &msg)) {
